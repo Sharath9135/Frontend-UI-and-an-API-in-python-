@@ -1,0 +1,316 @@
+Resume Analyzer - Full Stack (React + FastAPI + SQLite + Gemini via LangChain)
+
+This document contains a complete implementation blueprint, runnable code snippets, folder structure, prompts and instructions to build the Resume Analyzer assignment you requested.
+
+Project structure (recommended)
+resume-analyzer/
+├─ backend/
+│ ├─ app/
+│ │ ├─ main.py # FastAPI app
+│ │ ├─ models.py # SQLAlchemy models
+│ │ ├─ schemas.py # Pydantic schemas
+│ │ ├─ crud.py # DB CRUD functions
+│ │ ├─ llm_client.py # LangChain/Gemini integration & prompt templates
+│ │ ├─ utils.py # PDF parsing, text extraction helpers
+│ │ ├─ db.py # DB session handling
+│ │ └─ config.py # env configs
+│ ├─ requirements.txt
+│ └─ Dockerfile (optional)
+├─ frontend/
+│ ├─ src/
+│ │ ├─ App.jsx # main React component
+│ │ ├─ components/
+│ │ │ ├─ UploadForm.jsx
+│ │ │ ├─ ResumeView.jsx
+│ │ │ ├─ ResumeTable.jsx
+│ │ │ └─ Modal.jsx
+│ │ ├─ api.js # lightweight fetch wrappers
+│ │ └─ index.js
+│ ├─ package.json
+│ └─ README.md
+├─ sample_data/
+│ ├─ resume_sample_1.pdf
+│ └─ resume_sample_2.pdf
+├─ screenshots/
+│ ├─ tab_upload.png
+│ └─ tab_history.png
+└─ README.md
+Decisions & notes
+
+Backend: FastAPI for quick async endpoints and builtin docs.
+
+DB: SQLite (SQLAlchemy) as the assignment requested in Tech Stacks (easy to swap to Postgres later).
+
+LLM: Provide a LangChain-compatible adapter layer. The implementation uses a small wrapper where you can plug in Gemini free-tier credentials or a locally hosted model. The llm_client.py contains prompt templates and a generate_resume_analysis(text) function.
+
+Resume parsing: Use pdfminer.six / python-docx / pyresparser-style parsing. We'll include a robust text extraction helper and some regex-based extractors for name/email/phone, plus an experience and skills extractor that uses the LLM to structure complex sections.
+
+Frontend: React functional components + hooks. Two tabs (Upload / History). History lists DB rows; Details opens modal and displays parsed JSON exactly as Upload tab shows.
+
+Backend: code snippets
+
+Note: put these files under backend/app/.
+
+requirements.txt
+fastapi
+uvicorn[standard]
+sqlalchemy
+alembic
+pydantic
+python-multipart
+pdfminer.six
+pypdf
+python-dotenv
+requests
+langchain
+
+# any google/vertex libs you prefer to call Gemini (optional)
+config.py
+from pathlib import Path
+from dotenv import load_dotenv
+import os
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / '.env')
+
+
+DATABASE_URL = os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR / 'resumes.db'}")
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
+GEMINI_ENDPOINT = os.getenv('GEMINI_ENDPOINT', '')
+db.py
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, declarative_base
+from .config import DATABASE_URL
+
+
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+
+# Dependency
+def get_db():
+db = SessionLocal()
+try:
+yield db
+finally:
+db.close()
+models.py
+from sqlalchemy import Column, Integer, String, Text, DateTime
+from sqlalchemy.types import JSON
+from .db import Base
+from datetime import datetime
+
+
+class Resume(Base):
+__tablename__ = 'resumes'
+id = Column(Integer, primary_key=True, index=True)
+filename = Column(String, nullable=False)
+uploaded_at = Column(DateTime, default=datetime.utcnow)
+
+
+# extracted fields (keep JSON for flexible storage)
+parsed_json = Column(JSON, nullable=False)
+
+
+# text content (optional) for re-processing
+raw_text = Column(Text)
+schemas.py
+from pydantic import BaseModel, EmailStr
+from typing import List, Optional, Dict, Any
+from datetime import datetime
+
+
+class ParsedResume(BaseModel):
+name: Optional[str]
+email: Optional[EmailStr]
+phone: Optional[str]
+headline: Optional[str]
+location: Optional[str]
+linkedin: Optional[str]
+website: Optional[str]
+core_skills: Optional[List[str]]
+tools: Optional[List[str]]
+languages: Optional[List[str]]
+education: Optional[List[Dict[str, Any]]]
+experience: Optional[List[Dict[str, Any]]]
+certifications: Optional[List[str]]
+projects: Optional[List[Dict[str, Any]]]
+summary: Optional[str]
+soft_skills: Optional[List[str]]
+keywords: Optional[List[str]]
+resume_rating: Optional[int]
+improvement_areas: Optional[str]
+upskill_suggestions: Optional[List[str]]
+
+
+class ResumeCreate(BaseModel):
+filename: str
+parsed_json: ParsedResume
+raw_text: Optional[str]
+
+
+class ResumeOut(BaseModel):
+id: int
+filename: str
+uploaded_at: datetime
+parsed_json: ParsedResume
+
+
+class Config:
+orm_mode = True
+utils.py (text extraction + helpers)
+from pdfminer.high_level import extract_text
+import re
+
+
+EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+PHONE_RE = re.compile(r"(\+?\d[\d \-()]{7,}\d)")
+
+
+def extract_text_from_pdf(path_or_fileobj) -> str:
+# accepts path or file-like
+text = extract_text(path_or_fileobj)
+return text
+
+
+def extract_basic_contacts(text: str) -> dict:
+email = EMAIL_RE.search(text)
+phone = PHONE_RE.search(text)
+return {
+'email': email.group(0) if email else None,
+'phone': phone.group(0) if phone else None,
+}
+llm_client.py (LangChain-ish wrapper + prompt templates)
+import os
+from .config import GEMINI_API_KEY, GEMINI_ENDPOINT
+from typing import Dict
+
+
+# We'll keep this adapter minimal. You can swap implementation to Vertex AI or other.
+# This function should call Gemini via whichever client you prefer and return structured JSON.
+
+
+PROMPT_PREFIX = '''You are an expert resume parser and career coach. Given a candidate's resume text, do the following and return JSON only (no extra commentary):
+1. Extract as many structured fields as possible (name, email, phone, headline, location, linkedin, website, education, experience with company/role/start-end/description, projects, certifications, skills split into core_skills/tools/languages, soft_skills).
+2. Provide a concise resume_rating from 1-10 based on clarity, formatting, relevance to software engineering roles (explain as short text in improvement_areas), and list 5 very specific improvement suggestions.
+3. Provide 5 upskill_suggestions targeted to this candidate: each suggestion should be actionable (specific course, topic, or certification) and include expected impact and difficulty level (beginner/intermediate/advanced).
+
+
+Return JSON with these top level keys: name, email, phone, headline, location, linkedin, website, core_skills, tools, languages, education, experience, projects, certifications, soft_skills, resume_rating, improvement_areas, upskill_suggestions, raw_keywords
+
+
+Resume text:
+"""
+{resume_text}
+"""
+
+
+Make sure JSON fields are well-formed (arrays where appropriate).'''
+
+
+
+
+def call_gemini(prompt: str) -> str:
+# Placeholder: you should implement call to Gemini / Vertex AI / local LLM.
+# Here we raise NotImplementedError so developers replace it.
+raise NotImplementedError("Implement call_gemini to call your Gemini model or swap with LangChain client instance")
+
+
+
+
+def analyze_resume_text(text: str) -> Dict:
+prompt = PROMPT_PREFIX.format(resume_text=text)
+resp_text = call_gemini(prompt)
+# Attempt to parse JSON from model output
+import json
+try:
+parsed = json.loads(resp_text)
+return parsed
+except Exception as e:
+# fallback: return minimal
+return {"error": "llm_response_not_json", "raw": resp_text}
+crud.py
+from sqlalchemy.orm import Session
+from . import models, schemas
+
+
+def create_resume(db: Session, filename: str, parsed_json: dict, raw_text: str = None):
+db_item = models.Resume(filename=filename, parsed_json=parsed_json, raw_text=raw_text)
+db.add(db_item)
+db.commit()
+db.refresh(db_item)
+return db_item
+
+
+def list_resumes(db: Session, skip: int = 0, limit: int = 100):
+return db.query(models.Resume).order_by(models.Resume.uploaded_at.desc()).offset(skip).limit(limit).all()
+
+
+def get_resume(db: Session, resume_id: int):
+return db.query(models.Resume).filter(models.Resume.id == resume_id).first()
+main.py
+from fastapi import FastAPI, File, UploadFile, Depends, HTTPException
+from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session
+from .db import Base, engine, get_db
+from . import crud, llm_client, utils
+from .models import Resume
+from .schemas import ResumeOut
+import os
+
+
+Base.metadata.create_all(bind=engine)
+app = FastAPI(title="Resume Analyzer")
+
+
+@app.post('/upload')
+async def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_db)):
+if not file.filename.lower().endswith('.pdf'):
+raise HTTPException(status_code=400, detail='Only PDF resumes are supported in this demo')
+# save tempfile
+contents = await file.read()
+import tempfile, io
+tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.pdf')
+tmp.write(contents)
+tmp.flush()
+tmp.seek(0)
+text = utils.extract_text_from_pdf(tmp.name)
+
+
+# extract quick contact
+contacts = utils.extract_basic_contacts(text)
+
+
+# call LLM analysis
+parsed = llm_client.analyze_resume_text(text)
+# merge contacts if missing
+if isinstance(parsed, dict):
+parsed.setdefault('email', contacts.get('email'))
+parsed.setdefault('phone', contacts.get('phone'))
+
+
+# persist
+db_item = crud.create_resume(db=db, filename=file.filename, parsed_json=parsed, raw_text=text)
+return JSONResponse(status_code=201, content={"id": db_item.id, "parsed": parsed})
+
+
+@app.get('/resumes')
+def list_resumes_endpoint(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+items = crud.list_resumes(db, skip=skip, limit=limit)
+return items
+
+
+@app.get('/resumes/{resume_id}')
+def get_resume_endpoint(resume_id: int, db: Session = Depends(get_db)):
+item = crud.get_resume(db, resume_id)
+if not item:
+raise HTTPException(404, 'Not found')
+return item
+Frontend: React (single-file simplified example)
+
+Put these under frontend/src/ — a minimal implementation is provided. For production split components.
+
+api.js
+const BASE = process.env.REACT_APP_API_URL || 'http:/
